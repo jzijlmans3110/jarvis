@@ -1,0 +1,58 @@
+# ═══════════════════════════════════════════════════════════════
+#  J.A.R.V.I.S. — render.yaml
+#  Automatische Render deployment configuratie
+#  Docs: https://render.com/docs/blueprint-spec
+# ═══════════════════════════════════════════════════════════════
+
+services:
+  - type: web
+    name: jarvis-backend
+    runtime: node
+    region: frankfurt          # Dichtst bij Nederland
+    plan: free                 # Of 'starter' voor always-on ($7/mnd)
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+
+    # Auto-deploy bij nieuwe Git push
+    autoDeploy: true
+
+    envVars:
+      # ── VEREIST ──────────────────────────────────────────────
+      - key: NODE_ENV
+        value: production
+
+      - key: PORT
+        value: 10000            # Render gebruikt poort 10000
+
+      - key: JARVIS_API_SECRET
+        generateValue: false    # Zelf invullen in Render dashboard!
+        # Stel in via: Render dashboard → Environment → Add Variable
+
+      - key: ANTHROPIC_API_KEY
+        generateValue: false    # sk-ant-...
+
+      # ── SUPABASE (optioneel maar aanbevolen) ─────────────────
+      - key: SUPABASE_URL
+        generateValue: false    # https://xxxx.supabase.co
+
+      - key: SUPABASE_SERVICE_KEY
+        generateValue: false    # eyJ...
+
+      # ── N8N (optioneel) ───────────────────────────────────────
+      - key: N8N_URL
+        generateValue: false    # https://n8n.jouwdomein.nl
+
+      - key: N8N_API_KEY
+        generateValue: false
+
+      # ── GOOGLE CALENDAR (optioneel) ───────────────────────────
+      - key: GOOGLE_CLIENT_ID
+        generateValue: false
+
+      - key: GOOGLE_CLIENT_SECRET
+        generateValue: false
+
+      # ── CORS: zet op je Lovable URL na deployment ─────────────
+      - key: FRONTEND_URL
+        value: "*"              # Later wijzigen naar https://jouw-app.lovable.app
