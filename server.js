@@ -80,7 +80,7 @@ const auth = (req, res, next) => {
 app.get('/', (req, res) => res.redirect('/api/health'));
 
 app.get('/api/health', (req, res) => res.json({
-  status: 'operational', version: '3.0', name: 'J.A.R.V.I.S.',
+  status: 'operational', version: '3.1', name: 'J.A.R.V.I.S.',
   timestamp: new Date().toISOString(),
   services: {
     anthropic: !!anthropic,
@@ -88,6 +88,7 @@ app.get('/api/health', (req, res) => res.json({
     n8n: !!N8N_URL,
     google_calendar: !!(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET),
     elevenlabs: !!ELEVENLABS_KEY,
+    claude_code: true,
     telegram: !!TELEGRAM_BOT_TOKEN,
     email: !!SMTP_HOST,
     news: !!NEWS_API_KEY,
@@ -1309,6 +1310,469 @@ app.post('/api/voice/briefing', auth, async (req, res) => {
     res.setHeader('Content-Length', audioBuffer.byteLength);
     res.send(Buffer.from(audioBuffer));
   } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  CLAUDE CODE — Volledige terminal & code execution engine
+//  Geïntegreerd in de JARVIS terminal view
+//  Werkt als een AI-powered IDE + terminal combo
+// ═══════════════════════════════════════════════════════════════════════════
+
+// In-memory terminal sessions (per userId)
+const terminalSessions = {};
+
+const getSession = (userId) => {
+  if (!terminalSessions[userId]) {
+    terminalSessions[userId] = {
+      history: [],
+      files: {},          // virtueel bestandssysteem
+      cwd: '/workspace',
+      env: {},
+      created_at: new Date().toISOString(),
+    };
+  }
+  return terminalSessions[userId];
+};
+
+// POST /api/claude-code/run — Hoofd endpoint: stuurt commando naar Claude Code
+app.post('/api/claude-code/run', auth, async (req, res) => {
+  const { command, userId = 'default', mode = 'terminal' } = req.body;
+  if (!command) return res.status(400).json({ error: 'command required' });
+  if (!anthropic) return res.status(503).json({ error: 'Anthropic niet geconfigureerd' });
+
+  const session = getSession(userId);
+  session.history.push({ role: 'user', content: command, timestamp: new Date().toISOString() });
+
+  // Bouw context op van de huidige sessie
+  const filesContext = Object.keys(session.files).length
+    ? `
+Aanwezige bestanden:
+${Object.entries(session.files).map(([name, content]) => `- ${name} (${content.length} chars)`).join('
+')}`
+    : '
+Nog geen bestanden aangemaakt.';
+
+  const historyContext = session.history.slice(-10)
+    .map(h => `${h.role === 'user' ? '$ ' : ''}${h.content}`)
+    .join('
+');
+
+  const systemPrompt = `Je bent Claude Code, een geavanceerde AI terminal assistent geïntegreerd in J.A.R.V.I.S. voor Doctor Jerro Z.
+
+Je kunt:
+- Code schrijven, analyseren en debuggen in elke taal
+- Bestanden aanmaken, lezen, bewerken en verwijderen
+- Projecten opzetten (npm init, package.json, etc.)
+- Git commando's uitleggen en uitvoeren
+- Bash/shell scripts schrijven
+- APIs bouwen met Node.js/Express
+- React/Vue/HTML websites bouwen
+- Databases ontwerpen
+- Docker configuraties schrijven
+- CI/CD pipelines opzetten
+- Security audits uitvoeren
+- Performance optimaliseren
+
+WERKDIRECTORY: ${session.cwd}
+${filesContext}
+
+SESSIEMODUS: ${mode}
+
+RESPONSE FORMAAT:
+Geef altijd terug in dit exacte JSON formaat:
+{
+  "output": "terminal output tekst hier",
+  "files": [{"name": "bestandsnaam.ext", "content": "bestandsinhoud", "action": "create|update|delete"}],
+  "commands": ["optionele bash commando's om uit te voeren"],
+  "explanation": "korte uitleg van wat je hebt gedaan",
+  "next_steps": ["mogelijke volgende stappen"],
+  "error": null
+}
+
+Als er een fout is: zet het in het error veld.
+Spreek de gebruiker aan als Doctor Jerro Z wanneer je uitleg geeft.
+Wees efficiënt — geen onnodige tekst in de output.`;
+
+  try {
+    const msg = await anthropic.messages.create({
+      model: 'claude-opus-4-5',
+      max_tokens: 8000,
+      system: systemPrompt,
+      messages: [
+        // Geef sessiegeschiedenis mee als context
+        ...session.history.slice(-6).map(h => ({
+          role: h.role === 'user' ? 'user' : 'assistant',
+          content: h.content
+        })),
+        {
+          role: 'user',
+          content: `Commando/verzoek: ${command}
+
+Huidige bestanden in sessie:
+${JSON.stringify(Object.fromEntries(Object.entries(session.files).map(([k,v]) => [k, v.substring(0,200) + (v.length > 200 ? '...' : '')])))}`
+        }
+      ],
+    });
+
+    let result;
+    try {
+      const raw = msg.content[0].text.replace(/```json
+?/g, '').replace(/```
+?/g, '').trim();
+      result = JSON.parse(raw);
+    } catch {
+      // Als JSON parse mislukt, behandel als plain text output
+      result = {
+        output: msg.content[0].text,
+        files: [],
+        commands: [],
+        explanation: '',
+        next_steps: [],
+        error: null
+      };
+    }
+
+    // Verwerk bestanden in de sessie
+    if (result.files?.length) {
+      result.files.forEach(f => {
+        if (f.action === 'delete') {
+          delete session.files[f.name];
+        } else {
+          session.files[f.name] = f.content;
+        }
+      });
+    }
+
+    // Sla assistant response op in geschiedenis
+    session.history.push({
+      role: 'assistant',
+      content: result.output || result.explanation || '',
+      timestamp: new Date().toISOString()
+    });
+
+    // Sla sessie op in Supabase
+    if (supabase) {
+      supabase.from('claude_code_sessions').upsert({
+        user_id: userId,
+        history: session.history.slice(-50),
+        files: session.files,
+        cwd: session.cwd,
+        updated_at: new Date().toISOString(),
+      }, { onConflict: 'user_id' }).catch(() => {});
+    }
+
+    res.json({
+      ...result,
+      session: {
+        files: Object.keys(session.files),
+        cwd: session.cwd,
+        commands_run: session.history.length,
+      }
+    });
+
+  } catch (err) {
+    console.error('[CLAUDE CODE ERROR]', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/claude-code/exec — Simuleer echte code uitvoering via Claude
+app.post('/api/claude-code/exec', auth, async (req, res) => {
+  const { code, language = 'javascript', userId = 'default' } = req.body;
+  if (!code) return res.status(400).json({ error: 'code required' });
+  if (!anthropic) return res.status(503).json({ error: 'Anthropic niet geconfigureerd' });
+
+  try {
+    const msg = await anthropic.messages.create({
+      model: 'claude-opus-4-5',
+      max_tokens: 2048,
+      system: `Je simuleert code executie. Voer de code mentaal uit en geef de exacte output.
+Geef terug als JSON: {"output": "...", "error": null, "execution_time_ms": 42, "memory_kb": 128}
+Als er een runtime fout is: zet in error veld met rule nummer en beschrijving.
+Geef ALLEEN JSON terug.`,
+      messages: [{
+        role: 'user',
+        content: `Taal: ${language}
+
+Code:
+\`\`\`${language}
+${code}
+\`\`\``
+      }],
+    });
+
+    const raw = msg.content[0].text.replace(/```json
+?/g, '').replace(/```
+?/g, '').trim();
+    const result = JSON.parse(raw);
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/claude-code/files — bestanden in sessie ophalen
+app.get('/api/claude-code/files', auth, async (req, res) => {
+  const { userId = 'default' } = req.query;
+  const session = getSession(userId);
+  res.json({
+    files: Object.entries(session.files).map(([name, content]) => ({
+      name,
+      size: content.length,
+      lines: content.split('
+').length,
+      preview: content.substring(0, 100),
+      extension: name.split('.').pop(),
+    })),
+    cwd: session.cwd,
+    total: Object.keys(session.files).length,
+  });
+});
+
+// GET /api/claude-code/files/:filename — specifiek bestand ophalen
+app.get('/api/claude-code/files/:filename', auth, async (req, res) => {
+  const { userId = 'default' } = req.query;
+  const session = getSession(userId);
+  const content = session.files[req.params.filename];
+  if (!content && content !== '') return res.status(404).json({ error: 'Bestand niet gevonden' });
+  res.json({ name: req.params.filename, content, size: content.length, lines: content.split('
+').length });
+});
+
+// PUT /api/claude-code/files/:filename — bestand updaten
+app.put('/api/claude-code/files/:filename', auth, async (req, res) => {
+  const { userId = 'default', content = '' } = req.body;
+  const session = getSession(userId);
+  session.files[req.params.filename] = content;
+  res.json({ success: true, name: req.params.filename, size: content.length });
+});
+
+// DELETE /api/claude-code/files/:filename — bestand verwijderen
+app.delete('/api/claude-code/files/:filename', auth, async (req, res) => {
+  const { userId = 'default' } = req.query;
+  const session = getSession(userId);
+  delete session.files[req.params.filename];
+  res.json({ success: true });
+});
+
+// POST /api/claude-code/chat — conversationale code hulp (zonder commando uitvoeren)
+app.post('/api/claude-code/chat', auth, async (req, res) => {
+  const { message, context = '', userId = 'default' } = req.body;
+  if (!message) return res.status(400).json({ error: 'message required' });
+  if (!anthropic) return res.status(503).json({ error: 'Anthropic niet geconfigureerd' });
+
+  const session = getSession(userId);
+
+  try {
+    const msg = await anthropic.messages.create({
+      model: 'claude-opus-4-5',
+      max_tokens: 4096,
+      system: `Je bent Claude Code assistent in de JARVIS terminal van Doctor Jerro Z.
+Beantwoord vragen over code, architectuur, debugging en best practices.
+Gebruik Nederlandse uitleg maar code in het Engels.
+Huidige sessie bestanden: ${Object.keys(session.files).join(', ') || 'geen'}
+Context: ${context}`,
+      messages: [{ role: 'user', content: message }],
+    });
+    res.json({ reply: msg.content[0].text });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/claude-code/review — code review
+app.post('/api/claude-code/review', auth, async (req, res) => {
+  const { code, filename = 'code', language, focus = 'all' } = req.body;
+  if (!code) return res.status(400).json({ error: 'code required' });
+  if (!anthropic) return res.status(503).json({ error: 'Anthropic niet geconfigureerd' });
+
+  const focusInstructions = {
+    security: 'Focus op security kwetsbaarheden, SQL injection, XSS, etc.',
+    performance: 'Focus op performance bottlenecks en optimalisaties.',
+    style: 'Focus op code stijl, naming conventions en leesbaarheid.',
+    bugs: 'Focus op potentiële bugs en edge cases.',
+    all: 'Geef een complete review op alle aspecten.',
+  };
+
+  try {
+    const msg = await anthropic.messages.create({
+      model: 'claude-opus-4-5',
+      max_tokens: 3000,
+      system: `Je bent een expert code reviewer voor Doctor Jerro Z.
+${focusInstructions[focus] || focusInstructions.all}
+Geef concrete, actionable feedback in het Nederlands.
+Structuur: 1) Samenvatting 2) Issues (met regelnummers) 3) Verbeterd code voorbeeld 4) Score /10`,
+      messages: [{
+        role: 'user',
+        content: `Review dit bestand: ${filename}
+Taal: ${language || 'auto-detect'}
+
+\`\`\`
+${code}
+\`\`\``
+      }],
+    });
+    res.json({ review: msg.content[0].text, filename, focus });
+  } catch (err) {
+    res.status(500).json({ error: err.message }); }
+});
+
+// POST /api/claude-code/explain — leg code uit
+app.post('/api/claude-code/explain', auth, async (req, res) => {
+  const { code, level = 'intermediate' } = req.body;
+  if (!code) return res.status(400).json({ error: 'code required' });
+  if (!anthropic) return res.status(503).json({ error: 'Anthropic niet geconfigureerd' });
+
+  const levels = {
+    beginner: 'Leg uit alsof ik net begin met programmeren. Gebruik simpele taal en analogieën.',
+    intermediate: 'Leg uit voor een developer met 2-3 jaar ervaring.',
+    expert: 'Geef een diepgaande technische uitleg inclusief internals en trade-offs.',
+  };
+
+  try {
+    const msg = await anthropic.messages.create({
+      model: 'claude-opus-4-5',
+      max_tokens: 2048,
+      system: `Je bent een code uitlegger voor Doctor Jerro Z. ${levels[level] || levels.intermediate}
+Spreek in het Nederlands. Wees specifiek over wat elke regel doet.`,
+      messages: [{ role: 'user', content: `Leg deze code uit:
+\`\`\`
+${code}
+\`\`\`` }],
+    });
+    res.json({ explanation: msg.content[0].text });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/claude-code/fix — debug en fix code automatisch
+app.post('/api/claude-code/fix', auth, async (req, res) => {
+  const { code, error: errorMsg, language } = req.body;
+  if (!code) return res.status(400).json({ error: 'code required' });
+  if (!anthropic) return res.status(503).json({ error: 'Anthropic niet geconfigureerd' });
+
+  try {
+    const msg = await anthropic.messages.create({
+      model: 'claude-opus-4-5',
+      max_tokens: 4096,
+      system: `Je bent een expert debugger voor Doctor Jerro Z.
+Analyseer de code, identificeer het probleem, en geef de gecorrigeerde versie.
+Geef terug als JSON: {"fixed_code": "...", "explanation": "wat was fout en waarom", "changes": ["lijst van wijzigingen"]}
+Geef ALLEEN JSON terug.`,
+      messages: [{
+        role: 'user',
+        content: `Code met probleem:
+\`\`\`${language || ''}
+${code}
+\`\`\`
+${errorMsg ? `
+Foutmelding: ${errorMsg}` : ''}`
+      }],
+    });
+
+    const raw = msg.content[0].text.replace(/```json
+?/g, '').replace(/```
+?/g, '').trim();
+    const result = JSON.parse(raw);
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/claude-code/session — sessie info ophalen
+app.get('/api/claude-code/session', auth, async (req, res) => {
+  const { userId = 'default' } = req.query;
+  const session = getSession(userId);
+  res.json({
+    files: Object.keys(session.files),
+    cwd: session.cwd,
+    history_length: session.history.length,
+    created_at: session.created_at,
+    last_command: session.history.at(-1)?.content || null,
+  });
+});
+
+// DELETE /api/claude-code/session — reset sessie
+app.delete('/api/claude-code/session', auth, async (req, res) => {
+  const { userId = 'default' } = req.query;
+  delete terminalSessions[userId];
+  res.json({ success: true, message: 'Sessie gereset' });
+});
+
+// POST /api/claude-code/project — maak volledig project aan
+app.post('/api/claude-code/project', auth, async (req, res) => {
+  const { type, name, description, userId = 'default' } = req.body;
+  if (!type || !name) return res.status(400).json({ error: 'type and name required' });
+  if (!anthropic) return res.status(503).json({ error: 'Anthropic niet geconfigureerd' });
+
+  const templates = {
+    'node-api': 'Node.js REST API met Express, CORS, dotenv, en basis auth middleware',
+    'react-app': 'React app met Vite, React Router, en een mooie dark UI',
+    'fullstack': 'Fullstack app: React frontend + Node.js backend + Supabase integratie',
+    'landing-page': 'Professionele one-page website met animations en contact form',
+    'telegram-bot': 'Telegram bot met commando handlers en webhook support',
+    'n8n-workflow': 'Volledige n8n workflow JSON met meerdere nodes',
+    'chrome-extension': 'Chrome extensie met popup, background script en content script',
+    'cli-tool': 'Node.js CLI tool met commander.js en kleur output',
+  };
+
+  try {
+    const session = getSession(userId);
+
+    const msg = await anthropic.messages.create({
+      model: 'claude-opus-4-5',
+      max_tokens: 8000,
+      system: `Je maakt een compleet project aan voor Doctor Jerro Z.
+Type: ${type} — ${templates[type] || type}
+
+Maak ALLE benodigde bestanden aan. Elke bestand moet volledig werkende code bevatten.
+Geen placeholders of TODOs.
+
+Geef terug als JSON:
+{
+  "files": [{"name": "path/bestand.ext", "content": "volledige inhoud"}],
+  "setup_commands": ["npm install", "etc"],
+  "description": "wat dit project doet",
+  "structure": "bestandsstructuur als ASCII tree",
+  "next_steps": ["stap 1", "stap 2"]
+}`,
+      messages: [{
+        role: 'user',
+        content: `Project naam: ${name}
+Type: ${type}
+Beschrijving: ${description || 'Standaard ' + type + ' project'}`
+      }],
+    });
+
+    const raw = msg.content[0].text.replace(/```json
+?/g, '').replace(/```
+?/g, '').trim();
+    const result = JSON.parse(raw);
+
+    // Sla alle bestanden op in sessie
+    result.files?.forEach(f => {
+      session.files[f.name] = f.content;
+    });
+
+    // Sla op in Supabase
+    if (supabase) {
+      await supabase.from('generated_code').insert({
+        type: 'project',
+        name,
+        description: description || type,
+        tech: type,
+        code: JSON.stringify(result.files),
+        created_at: new Date().toISOString(),
+      }).catch(() => {});
+    }
+
+    res.json({ ...result, project_name: name, type, files_created: result.files?.length || 0 });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
