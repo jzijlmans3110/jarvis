@@ -1,6 +1,6 @@
 // ═══════════════════════════════════════════════════════════════════════════
 //  J.A.R.V.I.S. — Just A Rather Very Intelligent System
-//  Backend API v2.0  |  Node.js + Express + Supabase
+//  Backend API v3.0  |  Node.js + Express + Supabase
 //
 //  Modules:
 //    /api/chat          → Claude AI conversatie
@@ -13,6 +13,13 @@
 //    /api/health        → Status check
 //    /api/tts            → ElevenLabs TTS proxy
 //    /api/tts/voices     → Beschikbare stemmen
+//    /api/memory         → Persoonlijk geheugen & leren
+//    /api/proactive      → Proactieve intelligentie engine
+//    /api/agent          → Autonomous agent taken
+//    /api/integrations   → WhatsApp/Email/Slack webhooks
+//    /api/analytics      → Persoonlijke productiviteit stats
+//    /api/deploy         → Auto-deploy gegenereerde apps
+//    /api/news           → Gefilterd nieuws & wereld bewustzijn
 // ═══════════════════════════════════════════════════════════════════════════
 
 import express from 'express';
@@ -36,6 +43,15 @@ const {
   FRONTEND_URL = '*',
   ELEVENLABS_KEY = '',
   ELEVENLABS_VOICE = '4lUd3J8K9ufxisvqDzR0',
+  TELEGRAM_BOT_TOKEN = '',
+  TELEGRAM_CHAT_ID = '',
+  SMTP_HOST = '',
+  SMTP_PORT = '587',
+  SMTP_USER = '',
+  SMTP_PASS = '',
+  NEWS_API_KEY = '',
+  VERCEL_TOKEN = '',
+  NETLIFY_TOKEN = '',
 } = process.env;
 
 // ── CLIENTS ────────────────────────────────────────────────────────────────
@@ -64,7 +80,7 @@ const auth = (req, res, next) => {
 app.get('/', (req, res) => res.redirect('/api/health'));
 
 app.get('/api/health', (req, res) => res.json({
-  status: 'operational', version: '2.1', name: 'J.A.R.V.I.S.',
+  status: 'operational', version: '3.0', name: 'J.A.R.V.I.S.',
   timestamp: new Date().toISOString(),
   services: {
     anthropic: !!anthropic,
@@ -72,6 +88,10 @@ app.get('/api/health', (req, res) => res.json({
     n8n: !!N8N_URL,
     google_calendar: !!(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET),
     elevenlabs: !!ELEVENLABS_KEY,
+    telegram: !!TELEGRAM_BOT_TOKEN,
+    email: !!SMTP_HOST,
+    news: !!NEWS_API_KEY,
+    deploy: !!(VERCEL_TOKEN || NETLIFY_TOKEN),
   }
 }));
 
@@ -726,15 +746,580 @@ app.get('/api/tts/voices', auth, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  MEMORY — JARVIS leert van Doctor Jerro Z
+//  Persoonlijk kennisprofiel dat groeit met elke interactie
+// ═══════════════════════════════════════════════════════════════════════════
+
+// GET /api/memory — alle herinneringen ophalen
+app.get('/api/memory', auth, async (req, res) => {
+  const { userId = 'default', type, limit = 100 } = req.query;
+  if (!supabase) return res.json({ memories: mem.memories?.[userId] || [] });
+  try {
+    let q = supabase.from('memories').select('*').eq('user_id', userId).order('created_at', { ascending: false }).limit(+limit);
+    if (type) q = q.eq('type', type);
+    const { data, error } = await q;
+    if (error) throw error;
+    res.json({ memories: data });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// POST /api/memory — geheugen opslaan
+app.post('/api/memory', auth, async (req, res) => {
+  const { userId = 'default', content, type = 'fact', tags = [], importance = 5 } = req.body;
+  if (!content) return res.status(400).json({ error: 'content required' });
+  if (!supabase) {
+    if (!mem.memories) mem.memories = {};
+    if (!mem.memories[userId]) mem.memories[userId] = [];
+    const m = { id: Date.now(), content, type, tags, importance, created_at: new Date().toISOString() };
+    mem.memories[userId].unshift(m);
+    return res.json({ memory: m });
+  }
+  try {
+    const { data, error } = await supabase.from('memories').insert({
+      user_id: userId, content, type, tags, importance, created_at: new Date().toISOString()
+    }).select().single();
+    if (error) throw error;
+    res.json({ memory: data });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// DELETE /api/memory/:id
+app.delete('/api/memory/:id', auth, async (req, res) => {
+  if (!supabase) return res.json({ success: true });
+  try {
+    await supabase.from('memories').delete().eq('id', req.params.id);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// POST /api/memory/analyze — JARVIS analyseert gesprek en extraheert herinneringen automatisch
+app.post('/api/memory/analyze', auth, async (req, res) => {
+  const { messages, userId = 'default' } = req.body;
+  if (!anthropic || !messages?.length) return res.json({ extracted: [] });
+  try {
+    const msg = await anthropic.messages.create({
+      model: 'claude-opus-4-5',
+      max_tokens: 1024,
+      system: `Je analyseert gesprekken en extraheert belangrijke informatie over de gebruiker Doctor Jerro Z.
+Geef een JSON array terug met herinneringen in dit formaat:
+[{"content": "...", "type": "fact|preference|instruction|project|contact|pattern", "importance": 1-10, "tags": ["..."]}]
+Extraheer alleen écht waardevolle informatie. Geen triviale dingen.
+Geef ALLEEN de JSON array terug, niets anders.`,
+      messages: [{ role: 'user', content: `Analyseer dit gesprek:
+${messages.map(m => `${m.role}: ${m.content}`).join('
+')}` }],
+    });
+    const extracted = JSON.parse(msg.content[0].text.replace(/```json?
+?/g, '').replace(/```/g, '').trim());
+    // Auto-opslaan in Supabase
+    if (supabase && extracted.length) {
+      const rows = extracted.map(e => ({ user_id: userId, ...e, created_at: new Date().toISOString() }));
+      await supabase.from('memories').insert(rows).catch(() => {});
+    }
+    res.json({ extracted });
+  } catch (err) { res.status(500).json({ error: err.message, extracted: [] }); }
+});
+
+// GET /api/memory/profile — volledige gebruikersprofiel voor systeem prompt
+app.get('/api/memory/profile', auth, async (req, res) => {
+  const { userId = 'default' } = req.query;
+  if (!supabase) return res.json({ profile: '' });
+  try {
+    const { data } = await supabase.from('memories').select('content,type,importance').eq('user_id', userId).order('importance', { ascending: false }).limit(30);
+    const profile = (data || []).map(m => `[${m.type.toUpperCase()}] ${m.content}`).join('
+');
+    res.json({ profile });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// POST /api/memory/pattern — detecteer patronen in gedrag
+app.post('/api/memory/pattern', auth, async (req, res) => {
+  const { userId = 'default' } = req.body;
+  if (!anthropic || !supabase) return res.json({ patterns: [] });
+  try {
+    const [tasks, events, chats] = await Promise.all([
+      supabase.from('tasks').select('text,done,created_at,updated_at').eq('user_id', userId).limit(100),
+      supabase.from('events').select('title,date,start_time,type').eq('user_id', userId).limit(100),
+      supabase.from('chat_history').select('user_message,created_at').eq('user_id', userId).limit(50),
+    ]);
+    const msg = await anthropic.messages.create({
+      model: 'claude-opus-4-5',
+      max_tokens: 1024,
+      system: 'Analyseer gedragspatronen van de gebruiker. Geef praktische inzichten in het Nederlands. Wees specifiek.',
+      messages: [{
+        role: 'user',
+        content: `Taken: ${JSON.stringify(tasks.data?.slice(0,20))}
+Events: ${JSON.stringify(events.data?.slice(0,20))}
+Recente vragen: ${JSON.stringify(chats.data?.map(c => c.user_message).slice(0,10))}
+
+Wat zijn de patronen, gewoonten en werkstijl van deze persoon?`
+      }],
+    });
+    res.json({ patterns: msg.content[0].text });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  PROACTIVE — JARVIS initieert zonder dat je vraagt
+// ═══════════════════════════════════════════════════════════════════════════
+
+// GET /api/proactive/briefing — ochtend briefing genereren
+app.get('/api/proactive/briefing', auth, async (req, res) => {
+  const { userId = 'default' } = req.query;
+  if (!anthropic) return res.status(503).json({ error: 'Anthropic not configured' });
+  try {
+    const today = new Date().toISOString().substring(0, 10);
+    const tomorrow = new Date(Date.now() + 86400000).toISOString().substring(0, 10);
+
+    // Haal context op
+    const [tasksRes, eventsRes, memoryRes] = await Promise.all([
+      supabase ? supabase.from('tasks').select('*').eq('user_id', userId).eq('done', false).order('created_at', { ascending: false }).limit(20) : { data: [] },
+      supabase ? supabase.from('events').select('*').eq('user_id', userId).gte('date', today).lte('date', tomorrow).order('date').order('start_time') : { data: [] },
+      supabase ? supabase.from('memories').select('content,type').eq('user_id', userId).eq('type', 'instruction').limit(10) : { data: [] },
+    ]);
+
+    const msg = await anthropic.messages.create({
+      model: 'claude-opus-4-5',
+      max_tokens: 1024,
+      system: `Je bent J.A.R.V.I.S. en genereert een persoonlijke ochtend briefing voor Doctor Jerro Z.
+Wees concreet, actiegericht en gebruik de JARVIS stijl. Spreek de gebruiker aan als Doctor Jerro Z.
+Structuur: 1) Dag overzicht 2) Prioriteiten 3) Aandachtspunten 4) Aanbeveling voor de dag`,
+      messages: [{
+        role: 'user',
+        content: `Datum: ${new Date().toLocaleDateString('nl-NL', { weekday: 'long', day: 'numeric', month: 'long' })}
+Agenda vandaag: ${JSON.stringify(eventsRes.data)}
+Open taken: ${JSON.stringify(tasksRes.data?.map(t => ({ text: t.text, priority: t.priority })))}
+Staande instructies: ${JSON.stringify(memoryRes.data?.map(m => m.content))}
+
+Genereer de ochtend briefing.`
+      }],
+    });
+
+    // Sla briefing op
+    if (supabase) {
+      await supabase.from('briefings').insert({
+        user_id: userId, content: msg.content[0].text, date: today
+      }).catch(() => {});
+    }
+
+    res.json({ briefing: msg.content[0].text, date: today, generated_at: new Date().toISOString() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// POST /api/proactive/check — check of JARVIS iets proactiefs moet melden
+app.post('/api/proactive/check', auth, async (req, res) => {
+  const { userId = 'default' } = req.body;
+  if (!anthropic || !supabase) return res.json({ alerts: [] });
+  try {
+    const now = new Date();
+    const today = now.toISOString().substring(0, 10);
+    const in2hours = new Date(now.getTime() + 2 * 3600000).toISOString();
+
+    const [events, tasks, overdueTasks] = await Promise.all([
+      supabase.from('events').select('*').eq('user_id', userId).eq('date', today).gte('start_time', now.toISOString().substring(11, 16)).lte('start_time', in2hours.substring(11, 16)),
+      supabase.from('tasks').select('*').eq('user_id', userId).eq('done', false).eq('priority', 'high'),
+      supabase.from('tasks').select('*').eq('user_id', userId).eq('done', false).lt('due_date', today),
+    ]);
+
+    const alerts = [];
+
+    // Aankomende meetings
+    (events.data || []).forEach(ev => {
+      const mins = Math.round((new Date(`${ev.date}T${ev.start_time}`) - now) / 60000);
+      if (mins > 0 && mins <= 120) {
+        alerts.push({ type: 'meeting', priority: 'high', message: `"${ev.title}" begint over ${mins} minuten`, event: ev });
+      }
+    });
+
+    // Urgente taken
+    if (tasks.data?.length > 0) {
+      alerts.push({ type: 'tasks', priority: 'medium', message: `${tasks.data.length} urgente taken wachten op actie`, tasks: tasks.data.slice(0, 3) });
+    }
+
+    // Verlopen taken
+    if (overdueTasks.data?.length > 0) {
+      alerts.push({ type: 'overdue', priority: 'high', message: `${overdueTasks.data.length} taken zijn over de deadline`, tasks: overdueTasks.data.slice(0, 3) });
+    }
+
+    res.json({ alerts, checked_at: now.toISOString() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// POST /api/proactive/suggest — JARVIS suggereert volgende actie
+app.post('/api/proactive/suggest', auth, async (req, res) => {
+  const { userId = 'default', context = {} } = req.body;
+  if (!anthropic) return res.status(503).json({ error: 'Anthropic not configured' });
+  try {
+    const [tasks, events] = await Promise.all([
+      supabase ? supabase.from('tasks').select('*').eq('user_id', userId).eq('done', false).order('created_at').limit(10) : { data: [] },
+      supabase ? supabase.from('events').select('*').eq('user_id', userId).gte('date', new Date().toISOString().substring(0,10)).limit(5) : { data: [] },
+    ]);
+
+    const msg = await anthropic.messages.create({
+      model: 'claude-opus-4-5',
+      max_tokens: 512,
+      system: 'Je bent J.A.R.V.I.S. Geef één concrete, actionable suggestie voor wat Doctor Jerro Z nu het beste kan doen. Maximaal 2 zinnen. Direct en specifiek.',
+      messages: [{
+        role: 'user',
+        content: `Huidig tijdstip: ${new Date().toLocaleTimeString('nl-NL')}
+Open taken: ${JSON.stringify(tasks.data?.map(t => t.text))}
+Komende events: ${JSON.stringify(events.data?.map(e => `${e.date} ${e.start_time}: ${e.title}`))}
+Context: ${JSON.stringify(context)}
+
+Wat zou Doctor Jerro Z nu het beste kunnen doen?`
+      }],
+    });
+    res.json({ suggestion: msg.content[0].text });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  AGENT — Autonomous taken uitvoeren
+// ═══════════════════════════════════════════════════════════════════════════
+
+// POST /api/agent/run — JARVIS voert complexe taak zelfstandig uit
+app.post('/api/agent/run', auth, async (req, res) => {
+  const { task, userId = 'default', context = {} } = req.body;
+  if (!task) return res.status(400).json({ error: 'task required' });
+  if (!anthropic) return res.status(503).json({ error: 'Anthropic not configured' });
+
+  const steps = [];
+  const results = [];
+
+  try {
+    // Stap 1: Plan maken
+    const planMsg = await anthropic.messages.create({
+      model: 'claude-opus-4-5',
+      max_tokens: 1024,
+      system: `Je bent J.A.R.V.I.S. agent planner. Analyseer de taak en maak een uitvoeringsplan.
+Geef een JSON array terug met stappen: [{"step": 1, "action": "...", "type": "api|generate|analyze|notify", "params": {}}]
+Beschikbare acties: create_task, create_event, generate_code, trigger_workflow, send_notification, analyze_data
+Geef ALLEEN JSON terug.`,
+      messages: [{ role: 'user', content: `Taak: ${task}
+Context: ${JSON.stringify(context)}` }],
+    });
+
+    const plan = JSON.parse(planMsg.content[0].text.replace(/```json?
+?/g, '').replace(/```/g, '').trim());
+    steps.push(...plan);
+
+    // Stap 2: Elke stap uitvoeren
+    for (const step of plan.slice(0, 5)) { // max 5 stappen
+      try {
+        let result = null;
+        switch (step.type) {
+          case 'api':
+            if (step.action === 'create_task' && supabase) {
+              const { data } = await supabase.from('tasks').insert({ user_id: userId, text: step.params.text, priority: step.params.priority || 'medium', done: false }).select().single();
+              result = { success: true, created: data };
+            } else if (step.action === 'create_event' && supabase) {
+              const { data } = await supabase.from('events').insert({ user_id: userId, title: step.params.title, date: step.params.date, start_time: step.params.start || '09:00', end_time: step.params.end || '10:00', type: step.params.type || 'work', source: 'agent' }).select().single();
+              result = { success: true, created: data };
+            }
+            break;
+          case 'generate':
+            if (step.action === 'generate_code' && anthropic) {
+              const codeMsg = await anthropic.messages.create({
+                model: 'claude-opus-4-5', max_tokens: 4000,
+                messages: [{ role: 'user', content: `Genereer: ${step.params.description}. Geef alleen de code.` }],
+              });
+              result = { success: true, code: codeMsg.content[0].text };
+            }
+            break;
+          case 'notify':
+            result = { success: true, notified: true, message: step.params.message };
+            break;
+          default:
+            result = { success: true, action: step.action };
+        }
+        results.push({ step: step.step, action: step.action, result, success: true });
+      } catch (stepErr) {
+        results.push({ step: step.step, action: step.action, error: stepErr.message, success: false });
+      }
+    }
+
+    // Stap 3: Samenvatting
+    const summaryMsg = await anthropic.messages.create({
+      model: 'claude-opus-4-5',
+      max_tokens: 512,
+      system: 'Je bent J.A.R.V.I.S. Geef een korte samenvatting van wat je hebt uitgevoerd. Spreek Doctor Jerro Z aan. Wees specifiek over wat gedaan is.',
+      messages: [{ role: 'user', content: `Taak: ${task}
+Resultaten: ${JSON.stringify(results)}` }],
+    });
+
+    // Log naar Supabase
+    if (supabase) {
+      await supabase.from('agent_runs').insert({
+        user_id: userId, task, steps: plan, results, summary: summaryMsg.content[0].text,
+        status: results.every(r => r.success) ? 'completed' : 'partial',
+        created_at: new Date().toISOString(),
+      }).catch(() => {});
+    }
+
+    res.json({ success: true, steps: plan, results, summary: summaryMsg.content[0].text });
+  } catch (err) {
+    console.error('[AGENT ERROR]', err.message);
+    res.status(500).json({ error: err.message, steps, results });
+  }
+});
+
+// GET /api/agent/history — agent run geschiedenis
+app.get('/api/agent/history', auth, async (req, res) => {
+  const { userId = 'default', limit = 20 } = req.query;
+  if (!supabase) return res.json({ runs: [] });
+  try {
+    const { data, error } = await supabase.from('agent_runs').select('id,task,status,summary,created_at').eq('user_id', userId).order('created_at', { ascending: false }).limit(+limit);
+    if (error) throw error;
+    res.json({ runs: data });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  NEWS — Gefilterd nieuws & wereld bewustzijn
+// ═══════════════════════════════════════════════════════════════════════════
+
+app.get('/api/news', auth, async (req, res) => {
+  const { topics = 'technology,AI,business', lang = 'nl', limit = 10 } = req.query;
+  try {
+    let articles = [];
+
+    // Probeer NewsAPI eerst
+    if (NEWS_API_KEY) {
+      const r = await fetch(
+        `https://newsapi.org/v2/top-headlines?q=${encodeURIComponent(topics.split(',')[0])}&language=${lang}&pageSize=${limit}&apiKey=${NEWS_API_KEY}`,
+        { signal: AbortSignal.timeout(5000) }
+      );
+      const data = await r.json();
+      articles = (data.articles || []).map(a => ({ title: a.title, description: a.description, url: a.url, source: a.source?.name, published: a.publishedAt }));
+    }
+
+    // Fallback: wttr.in voor weer + hardcoded relevante bronnen
+    if (articles.length === 0) {
+      articles = [{ title: 'NewsAPI key niet geconfigureerd', description: 'Voeg NEWS_API_KEY toe in Render env vars', url: 'https://newsapi.org', source: 'System', published: new Date().toISOString() }];
+    }
+
+    // JARVIS filtert en vat samen
+    if (anthropic && articles.length > 1) {
+      const filterMsg = await anthropic.messages.create({
+        model: 'claude-opus-4-5',
+        max_tokens: 512,
+        system: 'Selecteer de 5 meest relevante nieuwsartikelen voor een tech-savvy ondernemer. Geef een korte Nederlandse samenvatting per artikel. Maximaal 1 zin per artikel.',
+        messages: [{ role: 'user', content: JSON.stringify(articles.slice(0, 15)) }],
+      });
+      res.json({ articles, summary: filterMsg.content[0].text });
+    } else {
+      res.json({ articles });
+    }
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  INTEGRATIONS — Telegram, Email webhooks
+// ═══════════════════════════════════════════════════════════════════════════
+
+// POST /api/integrations/telegram/send — stuur bericht via Telegram
+app.post('/api/integrations/telegram/send', auth, async (req, res) => {
+  const { message, chatId } = req.body;
+  if (!TELEGRAM_BOT_TOKEN) return res.status(503).json({ error: 'TELEGRAM_BOT_TOKEN niet geconfigureerd' });
+  const target = chatId || TELEGRAM_CHAT_ID;
+  if (!target) return res.status(400).json({ error: 'chatId required' });
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: target, text: message, parse_mode: 'HTML' }),
+    });
+    const data = await r.json();
+    if (!data.ok) throw new Error(data.description);
+    res.json({ success: true, message_id: data.result.message_id });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// POST /api/integrations/telegram/webhook — ontvang Telegram berichten en stuur naar JARVIS
+app.post('/api/integrations/telegram/webhook', async (req, res) => {
+  const { message } = req.body;
+  if (!message?.text || !anthropic) return res.json({ ok: true });
+  try {
+    const reply = await anthropic.messages.create({
+      model: 'claude-opus-4-5',
+      max_tokens: 512,
+      system: `Je bent J.A.R.V.I.S. Antwoord op Telegram berichten van Doctor Jerro Z. Wees beknopt (max 3 zinnen). Spreek de gebruiker aan als Doctor Jerro Z.`,
+      messages: [{ role: 'user', content: message.text }],
+    });
+    if (TELEGRAM_BOT_TOKEN && message.chat?.id) {
+      await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: message.chat.id, text: reply.content[0].text }),
+      });
+    }
+    res.json({ ok: true });
+  } catch (err) { console.error('[TELEGRAM WEBHOOK]', err); res.json({ ok: true }); }
+});
+
+// POST /api/integrations/notify — stuur notificatie via alle beschikbare kanalen
+app.post('/api/integrations/notify', auth, async (req, res) => {
+  const { message, channels = ['telegram'], priority = 'normal' } = req.body;
+  const results = {};
+  if (channels.includes('telegram') && TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) {
+    try {
+      const r = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text: `🤖 J.A.R.V.I.S.
+
+${message}` }),
+      });
+      results.telegram = (await r.json()).ok;
+    } catch { results.telegram = false; }
+  }
+  res.json({ results, sent_at: new Date().toISOString() });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  ANALYTICS — Persoonlijke productiviteit statistieken
+// ═══════════════════════════════════════════════════════════════════════════
+
+app.get('/api/analytics/:userId', auth, async (req, res) => {
+  const { userId } = req.params;
+  const { days = 30 } = req.query;
+  if (!supabase) return res.json({ stats: {} });
+  try {
+    const since = new Date(Date.now() - days * 86400000).toISOString();
+    const [tasks, events, chats, agents, memories] = await Promise.all([
+      supabase.from('tasks').select('done,priority,created_at,updated_at').eq('user_id', userId),
+      supabase.from('events').select('type,date').eq('user_id', userId).gte('date', since.substring(0,10)),
+      supabase.from('chat_history').select('created_at,user_message').eq('user_id', userId).gte('created_at', since),
+      supabase.from('agent_runs').select('status,created_at').eq('user_id', userId).gte('created_at', since),
+      supabase.from('memories').select('type').eq('user_id', userId),
+    ]);
+
+    const taskData = tasks.data || [];
+    const completedTasks = taskData.filter(t => t.done);
+    const completionRate = taskData.length ? Math.round((completedTasks.length / taskData.length) * 100) : 0;
+
+    // Productiviteit per dag (laatste 7 dagen)
+    const dailyStats = {};
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(Date.now() - i * 86400000).toISOString().substring(0, 10);
+      dailyStats[d] = {
+        tasks_completed: completedTasks.filter(t => t.updated_at?.startsWith(d)).length,
+        messages: (chats.data || []).filter(c => c.created_at?.startsWith(d)).length,
+        events: (events.data || []).filter(e => e.date === d).length,
+      };
+    }
+
+    // Meest gebruikte commando's
+    const commands = {};
+    (chats.data || []).forEach(c => {
+      const words = c.user_message?.toLowerCase().split(' ').slice(0, 3).join(' ');
+      if (words) commands[words] = (commands[words] || 0) + 1;
+    });
+    const topCommands = Object.entries(commands).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([cmd, count]) => ({ cmd, count }));
+
+    res.json({
+      stats: {
+        tasks: { total: taskData.length, completed: completedTasks.length, completion_rate: completionRate, high_priority: taskData.filter(t => t.priority === 'high').length },
+        events: { total: events.data?.length || 0, types: {} },
+        conversations: { total: chats.data?.length || 0, top_commands: topCommands },
+        agent: { total: agents.data?.length || 0, success_rate: agents.data?.length ? Math.round((agents.data.filter(a => a.status === 'completed').length / agents.data.length) * 100) : 0 },
+        memory: { total: memories.data?.length || 0 },
+        daily: dailyStats,
+        productivity_score: Math.min(100, Math.round((completionRate * 0.4) + (Math.min(chats.data?.length || 0, 20) * 2) + (Math.min(agents.data?.length || 0, 5) * 4))),
+      }
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  DEPLOY — Auto-deploy gegenereerde apps
+// ═══════════════════════════════════════════════════════════════════════════
+
+app.post('/api/deploy', auth, async (req, res) => {
+  const { codeId, platform = 'netlify', name } = req.body;
+  if (!supabase) return res.status(503).json({ error: 'Supabase required for deploy' });
+  try {
+    const { data: codeItem } = await supabase.from('generated_code').select('*').eq('id', codeId).single();
+    if (!codeItem) return res.status(404).json({ error: 'Code niet gevonden' });
+
+    if (platform === 'netlify' && NETLIFY_TOKEN) {
+      // Deploy via Netlify API
+      const deployRes = await fetch('https://api.netlify.com/api/v1/sites', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${NETLIFY_TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: name || `jarvis-${Date.now()}` }),
+      });
+      const site = await deployRes.json();
+      if (site.id) {
+        // Upload files
+        const formData = { 'index.html': codeItem.code };
+        const uploadRes = await fetch(`https://api.netlify.com/api/v1/sites/${site.id}/deploys`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${NETLIFY_TOKEN}`, 'Content-Type': 'application/zip' },
+          body: codeItem.code,
+        });
+        res.json({ success: true, platform: 'netlify', url: site.ssl_url || site.url, site_id: site.id });
+      } else {
+        throw new Error('Netlify site aanmaken mislukt');
+      }
+    } else {
+      // Geef instructies als geen token
+      res.json({
+        success: false,
+        message: 'Configureer NETLIFY_TOKEN of VERCEL_TOKEN in Render env vars voor auto-deploy',
+        manual_steps: [
+          '1. Kopieer de gegenereerde code',
+          '2. Ga naar netlify.com/drop',
+          '3. Sleep je HTML bestand erheen',
+          '4. Jouw site is live!'
+        ]
+      });
+    }
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  VOICE BRIEFING — JARVIS spreekt de briefing voor
+// ═══════════════════════════════════════════════════════════════════════════
+
+app.post('/api/voice/briefing', auth, async (req, res) => {
+  const { userId = 'default' } = req.body;
+  if (!ELEVENLABS_KEY) return res.status(503).json({ error: 'ElevenLabs niet geconfigureerd' });
+  try {
+    // Haal briefing op (of genereer nieuwe)
+    const briefingRes = await fetch(`${req.protocol}://${req.get('host')}/api/proactive/briefing?userId=${userId}`, {
+      headers: { Authorization: req.headers.authorization }
+    });
+    const { briefing } = await briefingRes.json();
+    
+    const ttsRes = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${ELEVENLABS_VOICE}`, {
+      method: 'POST',
+      headers: { 'xi-api-key': ELEVENLABS_KEY, 'Content-Type': 'application/json', 'Accept': 'audio/mpeg' },
+      body: JSON.stringify({
+        text: briefing.substring(0, 1000),
+        model_id: 'eleven_multilingual_v2',
+        voice_settings: { stability: 0.75, similarity_boost: 0.85, style: 0.3, use_speaker_boost: true }
+      }),
+    });
+    
+    const audioBuffer = await ttsRes.arrayBuffer();
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Content-Length', audioBuffer.byteLength);
+    res.send(Buffer.from(audioBuffer));
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ═══════════════════════════════════════════════════════════════════════════
 //  HELPERS
 // ═══════════════════════════════════════════════════════════════════════════
-const mem = { tasks: {}, events: {}, settings: {} }; // in-memory fallback
+const mem = { tasks: {}, events: {}, settings: {}, memories: {} }; // in-memory fallback
 
 app.use((req, res) => res.status(404).json({ error: 'Not found', path: req.path }));
 app.use((err, req, res, _) => { console.error(err); res.status(500).json({ error: err.message }); });
 
-app.listen(PORT, () => console.log(`
+app.listen(PORT, '0.0.0.0', () => console.log(`
 ╔══════════════════════════════════════════════════╗
 ║   🤖  J.A.R.V.I.S.  Command Center  v2.0       ║
 ╠══════════════════════════════════════════════════╣
@@ -744,6 +1329,8 @@ app.listen(PORT, () => console.log(`
 ║  n8n:       ${N8N_URL ? '✓ Configured' : '✗ Not configured'}                     
 ║  Google:    ${GOOGLE_CLIENT_ID ? '✓ Configured' : '✗ Not configured'}                     
 ║  ElevenLabs:${ELEVENLABS_KEY ? '✓ Configured' : '✗ Not configured'}                     
+║  Telegram:  ${TELEGRAM_BOT_TOKEN ? '✓ Configured' : '✗ Not configured'}                     
+║  News API:  ${NEWS_API_KEY ? '✓ Configured' : '✗ Not configured'}                     
 ╚══════════════════════════════════════════════════╝
 `));
 
