@@ -267,7 +267,7 @@ Geef ALLEEN geldige n8n workflow JSON terug, geen uitleg.`,
       messages: [{ role: 'user', content: prompts[type] || prompts.website }],
     });
 
-    const code = msg.content[0].text.replace(/```[\w]*\n?/g, '').replace(/```\n?/g, '').trim();
+    const code = msg.content[0].text.replace(/```[\w]*/g, '').replace(/```/g, '').trim();
 
     // Sla op in Supabase
     let saved = null;
@@ -298,7 +298,7 @@ app.post('/api/code/improve', auth, async (req, res) => {
         content: `Verbeter deze ${type} code op basis van de instructie.\n\nInstructie: ${instruction}\n\nCode:\n${code}\n\nGeef ALLEEN de verbeterde code terug, geen uitleg.`
       }],
     });
-    const improved = msg.content[0].text.replace(/```[\w]*\n?/g, '').replace(/```\n?/g, '').trim();
+    const improved = msg.content[0].text.replace(/```[\w]*/g, '').replace(/```/g, '').trim();
     res.json({ code: improved });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -809,11 +809,10 @@ Geef een JSON array terug met herinneringen in dit formaat:
 Extraheer alleen écht waardevolle informatie. Geen triviale dingen.
 Geef ALLEEN de JSON array terug, niets anders.`,
       messages: [{ role: 'user', content: `Analyseer dit gesprek:
-${messages.map(m => `${m.role}: ${m.content}`).join('
+      messages: [{ role: 'user', content: 'Analyseer dit gesprek:\n' + messages.map(m => m.role + ': ' + m.content).join('\n') }],
 ')}` }],
     });
-    const extracted = JSON.parse(msg.content[0].text.replace(/```json?
-?/g, '').replace(/```/g, '').trim());
+    const extracted = JSON.parse(msg.content[0].text.replace(/```json??/g, '').replace(/```/g, '').trim());
     // Auto-opslaan in Supabase
     if (supabase && extracted.length) {
       const rows = extracted.map(e => ({ user_id: userId, ...e, created_at: new Date().toISOString() }));
@@ -829,8 +828,7 @@ app.get('/api/memory/profile', auth, async (req, res) => {
   if (!supabase) return res.json({ profile: '' });
   try {
     const { data } = await supabase.from('memories').select('content,type,importance').eq('user_id', userId).order('importance', { ascending: false }).limit(30);
-    const profile = (data || []).map(m => `[${m.type.toUpperCase()}] ${m.content}`).join('
-');
+    const profile = (data || []).map(m => '[' + m.type.toUpperCase() + '] ' + m.content).join('\n');
     res.json({ profile });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -1002,8 +1000,7 @@ Geef ALLEEN JSON terug.`,
 Context: ${JSON.stringify(context)}` }],
     });
 
-    const plan = JSON.parse(planMsg.content[0].text.replace(/```json?
-?/g, '').replace(/```/g, '').trim());
+    const plan = JSON.parse(planMsg.content[0].text.replace(/```json??/g, '').replace(/```/g, '').trim());
     steps.push(...plan);
 
     // Stap 2: Elke stap uitvoeren
@@ -1346,17 +1343,12 @@ app.post('/api/claude-code/run', auth, async (req, res) => {
 
   // Bouw context op van de huidige sessie
   const filesContext = Object.keys(session.files).length
-    ? `
-Aanwezige bestanden:
-${Object.entries(session.files).map(([name, content]) => `- ${name} (${content.length} chars)`).join('
-')}`
-    : '
-Nog geen bestanden aangemaakt.';
+    ? 'Aanwezige bestanden:\n' + Object.entries(session.files).map(([name, cont]) => '- ' + name + ' (' + cont.length + ' chars)').join('\n')
+    : 'Nog geen bestanden aangemaakt.';
 
   const historyContext = session.history.slice(-10)
-    .map(h => `${h.role === 'user' ? '$ ' : ''}${h.content}`)
-    .join('
-');
+    .map(h => (h.role === 'user' ? '$ ' : '') + h.content)
+    .join('\n');
 
   const systemPrompt = `Je bent Claude Code, een geavanceerde AI terminal assistent geïntegreerd in J.A.R.V.I.S. voor Doctor Jerro Z.
 
@@ -1417,9 +1409,7 @@ ${JSON.stringify(Object.fromEntries(Object.entries(session.files).map(([k,v]) =>
 
     let result;
     try {
-      const raw = msg.content[0].text.replace(/```json
-?/g, '').replace(/```
-?/g, '').trim();
+      const raw = msg.content[0].text.replace(/```[\w]*/g, '').replace(/```/g, '').trim();
       result = JSON.parse(raw);
     } catch {
       // Als JSON parse mislukt, behandel als plain text output
@@ -1502,9 +1492,7 @@ ${code}
       }],
     });
 
-    const raw = msg.content[0].text.replace(/```json
-?/g, '').replace(/```
-?/g, '').trim();
+    const raw = msg.content[0].text.replace(/```[\w]*/g, '').replace(/```/g, '').trim();
     const result = JSON.parse(raw);
     res.json(result);
   } catch (err) {
@@ -1520,8 +1508,7 @@ app.get('/api/claude-code/files', auth, async (req, res) => {
     files: Object.entries(session.files).map(([name, content]) => ({
       name,
       size: content.length,
-      lines: content.split('
-').length,
+      lines: content.split('\n').length,
       preview: content.substring(0, 100),
       extension: name.split('.').pop(),
     })),
@@ -1536,8 +1523,7 @@ app.get('/api/claude-code/files/:filename', auth, async (req, res) => {
   const session = getSession(userId);
   const content = session.files[req.params.filename];
   if (!content && content !== '') return res.status(404).json({ error: 'Bestand niet gevonden' });
-  res.json({ name: req.params.filename, content, size: content.length, lines: content.split('
-').length });
+  res.json({ name: req.params.filename, content, size: content.length, lines: content.split('\n').length });
 });
 
 // PUT /api/claude-code/files/:filename — bestand updaten
@@ -1672,9 +1658,7 @@ Foutmelding: ${errorMsg}` : ''}`
       }],
     });
 
-    const raw = msg.content[0].text.replace(/```json
-?/g, '').replace(/```
-?/g, '').trim();
+    const raw = msg.content[0].text.replace(/```[\w]*/g, '').replace(/```/g, '').trim();
     const result = JSON.parse(raw);
     res.json(result);
   } catch (err) {
@@ -1747,9 +1731,7 @@ Beschrijving: ${description || 'Standaard ' + type + ' project'}`
       }],
     });
 
-    const raw = msg.content[0].text.replace(/```json
-?/g, '').replace(/```
-?/g, '').trim();
+    const raw = msg.content[0].text.replace(/```[\w]*/g, '').replace(/```/g, '').trim();
     const result = JSON.parse(raw);
 
     // Sla alle bestanden op in sessie
