@@ -11,6 +11,8 @@
 //    /api/tasks         → Taken beheer
 //    /api/events        → Kalender events
 //    /api/health        → Status check
+//    /api/tts            → ElevenLabs TTS proxy
+//    /api/tts/voices     → Beschikbare stemmen
 // ═══════════════════════════════════════════════════════════════════════════
 
 import express from 'express';
@@ -32,6 +34,8 @@ const {
   GOOGLE_CLIENT_ID = '',
   GOOGLE_CLIENT_SECRET = '',
   FRONTEND_URL = '*',
+  ELEVENLABS_KEY = '',
+  ELEVENLABS_VOICE = '4lUd3J8K9ufxisvqDzR0',
 } = process.env;
 
 // ── CLIENTS ────────────────────────────────────────────────────────────────
@@ -60,13 +64,14 @@ const auth = (req, res, next) => {
 app.get('/', (req, res) => res.redirect('/api/health'));
 
 app.get('/api/health', (req, res) => res.json({
-  status: 'operational', version: '2.0', name: 'J.A.R.V.I.S.',
+  status: 'operational', version: '2.1', name: 'J.A.R.V.I.S.',
   timestamp: new Date().toISOString(),
   services: {
     anthropic: !!anthropic,
     supabase: !!supabase,
     n8n: !!N8N_URL,
     google_calendar: !!(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET),
+    elevenlabs: !!ELEVENLABS_KEY,
   }
 }));
 
@@ -97,6 +102,7 @@ Je helpt de gebruiker met:
 - Alles via één platform
 
 Je spreekt Nederlands, bent intelligent, efficiënt en subtiel sarcastisch.
+Je noemt de gebruiker ALTIJD 'Doctor Jerro Z' — nooit 'meneer' of iets anders.
 Je geeft acties terug in gestructureerd JSON formaat wanneer de gebruiker iets wil uitvoeren:
 
 ACTIES (gebruik exact dit formaat):
@@ -622,6 +628,104 @@ app.post('/api/analyze', auth, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  TTS — ElevenLabs Text to Speech proxy
+//  Vermijdt CORS problemen bij directe browser aanroepen
+// ═══════════════════════════════════════════════════════════════════════════
+app.post('/api/tts', auth, async (req, res) => {
+  const { text, voiceId } = req.body;
+  if (!text) return res.status(400).json({ error: 'text required' });
+
+  if (!ELEVENLABS_KEY) {
+    return res.status(503).json({ 
+      error: 'ELEVENLABS_KEY niet ingesteld in Render env vars',
+      hint: 'Voeg ELEVENLABS_KEY toe via Render dashboard → Environment'
+    });
+  }
+
+  const voice = voiceId || ELEVENLABS_VOICE;
+
+  const clean = text
+    .replace(/```[\s\S]*?```/g, 'code blok')
+    .replace(/\[[\s\S]*?\]/g, '')
+    .replace(/[#*_`>]/g, '')
+    .replace(/\n+/g, ' ')
+    .trim()
+    .substring(0, 800);
+
+  if (!clean) return res.status(400).json({ error: 'No speakable text after cleaning' });
+
+  try {
+    console.log(`[TTS] Requesting ElevenLabs voice ${voice}, ${clean.length} chars`);
+    
+    const response = await fetch(
+      `https://api.elevenlabs.io/v1/text-to-speech/${voice}`,
+      {
+        method: 'POST',
+        headers: {
+          'xi-api-key': ELEVENLABS_KEY,
+          'Content-Type': 'application/json',
+          'Accept': 'audio/mpeg',
+        },
+        body: JSON.stringify({
+          text: clean,
+          model_id: 'eleven_multilingual_v2',
+          voice_settings: {
+            stability: 0.75,
+            similarity_boost: 0.85,
+            style: 0.3,
+            use_speaker_boost: true,
+          },
+        }),
+        signal: AbortSignal.timeout(15000),
+      }
+    );
+
+    if (!response.ok) {
+      const errText = await response.text();
+      console.error('[TTS ERROR] ElevenLabs:', response.status, errText);
+      return res.status(response.status).json({ 
+        error: `ElevenLabs fout ${response.status}`,
+        detail: errText,
+      });
+    }
+
+    const audioBuffer = await response.arrayBuffer();
+    console.log(`[TTS] Success — ${audioBuffer.byteLength} bytes`);
+
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Content-Length', audioBuffer.byteLength);
+    res.setHeader('Cache-Control', 'no-cache');
+    res.send(Buffer.from(audioBuffer));
+
+  } catch (err) {
+    console.error('[TTS ERROR]', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/tts/voices — beschikbare ElevenLabs stemmen ophalen
+app.get('/api/tts/voices', auth, async (req, res) => {
+  if (!ELEVENLABS_KEY) return res.status(503).json({ error: 'ELEVENLABS_KEY niet ingesteld' });
+  try {
+    const r = await fetch('https://api.elevenlabs.io/v1/voices', {
+      headers: { 'xi-api-key': ELEVENLABS_KEY },
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = await r.json();
+    res.json({ 
+      voices: (data.voices || []).map(v => ({ 
+        id: v.voice_id, 
+        name: v.name, 
+        category: v.category,
+        current: v.voice_id === ELEVENLABS_VOICE,
+      })),
+      configured_voice: ELEVENLABS_VOICE,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ═══════════════════════════════════════════════════════════════════════════
 //  HELPERS
 // ═══════════════════════════════════════════════════════════════════════════
@@ -639,6 +743,7 @@ app.listen(PORT, () => console.log(`
 ║  Supabase:  ${supabase ? '✓ Connected' : '✗ Not configured'}                     
 ║  n8n:       ${N8N_URL ? '✓ Configured' : '✗ Not configured'}                     
 ║  Google:    ${GOOGLE_CLIENT_ID ? '✓ Configured' : '✗ Not configured'}                     
+║  ElevenLabs:${ELEVENLABS_KEY ? '✓ Configured' : '✗ Not configured'}                     
 ╚══════════════════════════════════════════════════╝
 `));
 
