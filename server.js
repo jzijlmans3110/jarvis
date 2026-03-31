@@ -52,6 +52,18 @@ const {
   NEWS_API_KEY = '',
   VERCEL_TOKEN = '',
   NETLIFY_TOKEN = '',
+  COINGECKO_API_KEY = '',
+  ALPHA_VANTAGE_KEY = '',
+  TWITTER_BEARER_TOKEN = '',
+  INSTAGRAM_TOKEN = '',
+  LINKEDIN_TOKEN = '',
+  STRIPE_SECRET_KEY = '',
+  OPENWEATHER_KEY = '',
+  GITHUB_TOKEN = '',
+  SPOTIFY_CLIENT_ID = '',
+  SPOTIFY_CLIENT_SECRET = '',
+  HOME_ASSISTANT_URL = '',
+  HOME_ASSISTANT_TOKEN = '',
 } = process.env;
 
 // ── CLIENTS ────────────────────────────────────────────────────────────────
@@ -80,7 +92,7 @@ const auth = (req, res, next) => {
 app.get('/', (req, res) => res.redirect('/api/health'));
 
 app.get('/api/health', (req, res) => res.json({
-  status: 'operational', version: '3.1', name: 'J.A.R.V.I.S.',
+  status: 'operational', version: '4.0', name: 'J.A.R.V.I.S.',
   timestamp: new Date().toISOString(),
   services: {
     anthropic: !!anthropic,
@@ -93,6 +105,11 @@ app.get('/api/health', (req, res) => res.json({
     email: !!SMTP_HOST,
     news: !!NEWS_API_KEY,
     deploy: !!(VERCEL_TOKEN || NETLIFY_TOKEN),
+    finance: !!(COINGECKO_API_KEY || ALPHA_VANTAGE_KEY),
+    social: !!(TWITTER_BEARER_TOKEN || INSTAGRAM_TOKEN),
+    smart_home: !!HOME_ASSISTANT_URL,
+    github: !!GITHUB_TOKEN,
+    stripe: !!STRIPE_SECRET_KEY,
   }
 }));
 
@@ -1757,6 +1774,620 @@ Beschrijving: ${description || 'Standaard ' + type + ' project'}`
   }
 });
 
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  BIOMETRIC — Face Recognition Login
+//  Uses face-api.js descriptors stored server-side
+// ═══════════════════════════════════════════════════════════════════════════
+
+app.post('/api/biometric/register', auth, async (req, res) => {
+  const { userId = 'default', descriptor, label } = req.body;
+  if (!descriptor) return res.status(400).json({ error: 'descriptor required' });
+  if (!supabase) return res.status(503).json({ error: 'Supabase required' });
+  try {
+    const { data, error } = await supabase.from('biometric_profiles').upsert({
+      user_id: userId, descriptor: JSON.stringify(descriptor),
+      label: label || 'Doctor Jerro Z', registered_at: new Date().toISOString()
+    }, { onConflict: 'user_id' }).select().single();
+    if (error) throw error;
+    res.json({ success: true, message: 'Gezichtsherkenning geregistreerd voor ' + (label || 'Doctor Jerro Z') });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/biometric/verify', async (req, res) => {
+  const { descriptor, userId = 'default' } = req.body;
+  if (!descriptor || !supabase) return res.status(400).json({ verified: false });
+  try {
+    const { data } = await supabase.from('biometric_profiles').select('descriptor,label').eq('user_id', userId).single();
+    if (!data) return res.json({ verified: false, reason: 'Geen profiel gevonden' });
+    const stored = JSON.parse(data.descriptor);
+    const input = descriptor;
+    // Euclidean distance between face descriptors
+    const distance = Math.sqrt(stored.reduce((sum, val, i) => sum + Math.pow(val - input[i], 2), 0));
+    const verified = distance < 0.5; // threshold
+    res.json({ verified, distance: Math.round(distance * 1000) / 1000, label: data.label });
+  } catch (err) { res.status(500).json({ verified: false, error: err.message }); }
+});
+
+app.delete('/api/biometric/:userId', auth, async (req, res) => {
+  if (!supabase) return res.json({ success: true });
+  try {
+    await supabase.from('biometric_profiles').delete().eq('user_id', req.params.userId);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  FINANCE — Real-time Crypto & Stocks
+// ═══════════════════════════════════════════════════════════════════════════
+
+// GET /api/finance/crypto — live crypto prijzen
+app.get('/api/finance/crypto', auth, async (req, res) => {
+  const { coins = 'bitcoin,ethereum,solana,cardano', currency = 'eur' } = req.query;
+  try {
+    const url = COINGECKO_API_KEY
+      ? `https://api.coingecko.com/api/v3/simple/price?ids=${coins}&vs_currencies=${currency}&include_24hr_change=true&include_market_cap=true&x_cg_demo_api_key=${COINGECKO_API_KEY}`
+      : `https://api.coingecko.com/api/v3/simple/price?ids=${coins}&vs_currencies=${currency}&include_24hr_change=true&include_market_cap=true`;
+    const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
+    const data = await r.json();
+    if (data.error) throw new Error(data.error);
+    // Format nicely
+    const formatted = Object.entries(data).map(([id, vals]) => ({
+      id, name: id.charAt(0).toUpperCase() + id.slice(1),
+      price: vals[currency], change_24h: vals[`${currency}_24h_change`],
+      market_cap: vals[`${currency}_market_cap`],
+      trend: vals[`${currency}_24h_change`] > 0 ? 'up' : 'down',
+    }));
+    res.json({ coins: formatted, currency, updated_at: new Date().toISOString() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// GET /api/finance/stocks — aandelen koersen
+app.get('/api/finance/stocks', auth, async (req, res) => {
+  const { symbols = 'AAPL,GOOGL,MSFT,TSLA,NVDA' } = req.query;
+  if (!ALPHA_VANTAGE_KEY) return res.json({ stocks: [], message: 'ALPHA_VANTAGE_KEY niet geconfigureerd' });
+  try {
+    const results = [];
+    const symbolList = symbols.split(',').slice(0, 5); // max 5 voor rate limits
+    for (const symbol of symbolList) {
+      try {
+        const r = await fetch(
+          `https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol=${symbol}&apikey=${ALPHA_VANTAGE_KEY}`,
+          { signal: AbortSignal.timeout(5000) }
+        );
+        const data = await r.json();
+        const quote = data['Global Quote'];
+        if (quote && quote['05. price']) {
+          results.push({
+            symbol: quote['01. symbol'],
+            price: parseFloat(quote['05. price']),
+            change: parseFloat(quote['09. change']),
+            change_percent: quote['10. change percent'],
+            volume: parseInt(quote['06. volume']),
+            trend: parseFloat(quote['09. change']) >= 0 ? 'up' : 'down',
+          });
+        }
+      } catch {}
+    }
+    res.json({ stocks: results, updated_at: new Date().toISOString() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// GET /api/finance/portfolio — portfolio tracking
+app.get('/api/finance/portfolio', auth, async (req, res) => {
+  const { userId = 'default' } = req.query;
+  if (!supabase) return res.json({ portfolio: [], total_value: 0 });
+  try {
+    const { data } = await supabase.from('portfolio').select('*').eq('user_id', userId);
+    if (!data?.length) return res.json({ portfolio: [], total_value: 0 });
+    // Get current prices
+    const cryptoIds = data.filter(h => h.type === 'crypto').map(h => h.symbol).join(',');
+    let prices = {};
+    if (cryptoIds) {
+      const r = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${cryptoIds}&vs_currencies=eur`);
+      prices = await r.json();
+    }
+    const portfolio = data.map(holding => {
+      const currentPrice = prices[holding.symbol]?.eur || holding.avg_buy_price;
+      const currentValue = currentPrice * holding.amount;
+      const pnl = currentValue - (holding.avg_buy_price * holding.amount);
+      return { ...holding, current_price: currentPrice, current_value: currentValue, pnl, pnl_percent: (pnl / (holding.avg_buy_price * holding.amount)) * 100 };
+    });
+    const total_value = portfolio.reduce((s, h) => s + h.current_value, 0);
+    const total_pnl = portfolio.reduce((s, h) => s + h.pnl, 0);
+    res.json({ portfolio, total_value, total_pnl, updated_at: new Date().toISOString() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// POST /api/finance/portfolio — holding toevoegen
+app.post('/api/finance/portfolio', auth, async (req, res) => {
+  const { userId = 'default', symbol, name, type, amount, avg_buy_price } = req.body;
+  if (!symbol || !amount) return res.status(400).json({ error: 'symbol and amount required' });
+  if (!supabase) return res.status(503).json({ error: 'Supabase required' });
+  try {
+    const { data, error } = await supabase.from('portfolio').upsert({
+      user_id: userId, symbol, name: name || symbol, type: type || 'crypto',
+      amount: parseFloat(amount), avg_buy_price: parseFloat(avg_buy_price) || 0,
+      added_at: new Date().toISOString(),
+    }, { onConflict: 'user_id,symbol' }).select().single();
+    if (error) throw error;
+    res.json({ holding: data });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// GET /api/finance/news — financieel nieuws
+app.get('/api/finance/news', auth, async (req, res) => {
+  const { topic = 'crypto bitcoin ethereum' } = req.query;
+  try {
+    if (NEWS_API_KEY) {
+      const r = await fetch(`https://newsapi.org/v2/everything?q=${encodeURIComponent(topic)}&sortBy=publishedAt&pageSize=10&apiKey=${NEWS_API_KEY}&language=en`, { signal: AbortSignal.timeout(5000) });
+      const data = await r.json();
+      return res.json({ articles: (data.articles || []).map(a => ({ title: a.title, description: a.description, url: a.url, source: a.source?.name, published: a.publishedAt })) });
+    }
+    res.json({ articles: [], message: 'NEWS_API_KEY niet geconfigureerd' });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  AUTONOMOUS AGENT DAEMON — Werkt zelfstandig op de achtergrond
+// ═══════════════════════════════════════════════════════════════════════════
+
+const agentSchedules = new Map(); // in-memory scheduler
+
+// POST /api/agent/autonomous — start een zelfstandige taak
+app.post('/api/agent/autonomous', auth, async (req, res) => {
+  const { task, schedule, userId = 'default', immediate = false } = req.body;
+  if (!task) return res.status(400).json({ error: 'task required' });
+  if (!anthropic) return res.status(503).json({ error: 'Anthropic required' });
+
+  const taskId = `task_${Date.now()}`;
+
+  const executeAutonomousTask = async () => {
+    console.log(`[AGENT] Executing autonomous task: ${task}`);
+    try {
+      // JARVIS plans and executes
+      const planMsg = await anthropic.messages.create({
+        model: 'claude-opus-4-5',
+        max_tokens: 2048,
+        system: `Je bent een autonome JARVIS agent voor Doctor Jerro Z.
+Voer de taak volledig zelfstandig uit. Gebruik beschikbare API endpoints.
+Geef JSON terug: {"actions": [{"type": "...", "endpoint": "...", "body": {...}, "description": "..."}], "summary": "..."}
+Acties: create_task, create_event, send_notification, analyze_data, generate_code`,
+        messages: [{ role: 'user', content: `Voer deze taak uit: ${task}
+Gebruiker: Doctor Jerro Z
+Tijd: ${new Date().toLocaleString('nl-NL')}` }],
+      });
+
+      let plan;
+      try {
+        plan = JSON.parse(planMsg.content[0].text.replace(/```json?/g, '').replace(/```/g, '').trim());
+      } catch {
+        plan = { actions: [], summary: planMsg.content[0].text };
+      }
+
+      // Execute each action
+      const results = [];
+      for (const action of (plan.actions || []).slice(0, 5)) {
+        try {
+          if (action.type === 'create_task' && supabase) {
+            const { data } = await supabase.from('tasks').insert({ user_id: userId, text: action.body?.text || action.description, priority: action.body?.priority || 'medium', done: false }).select().single();
+            results.push({ action: action.type, success: true, data });
+          } else if (action.type === 'create_event' && supabase) {
+            const { data } = await supabase.from('events').insert({ user_id: userId, title: action.body?.title || action.description, date: action.body?.date || new Date().toISOString().substring(0,10), start_time: action.body?.start || '09:00', end_time: action.body?.end || '10:00', type: 'work', source: 'autonomous_agent' }).select().single();
+            results.push({ action: action.type, success: true, data });
+          } else if (action.type === 'send_notification' && TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) {
+            const r = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text: `🤖 JARVIS Agent
+
+${action.body?.message || action.description}` }),
+            });
+            results.push({ action: action.type, success: (await r.json()).ok });
+          }
+        } catch (e) { results.push({ action: action.type, success: false, error: e.message }); }
+      }
+
+      // Log to Supabase
+      if (supabase) {
+        await supabase.from('agent_runs').insert({
+          user_id: userId, task, steps: plan.actions || [], results,
+          summary: plan.summary || 'Taak uitgevoerd', status: 'completed',
+          created_at: new Date().toISOString(),
+        }).catch(() => {});
+      }
+
+      // Notify via Telegram
+      if (TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) {
+        await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text: `✅ JARVIS Agent voltooid
+
+${plan.summary || task}
+
+${results.length} acties uitgevoerd` }),
+        }).catch(() => {});
+      }
+
+      return { success: true, results, summary: plan.summary };
+    } catch (err) {
+      console.error('[AGENT ERROR]', err.message);
+      return { success: false, error: err.message };
+    }
+  };
+
+  // Execute immediately or schedule
+  if (immediate || !schedule) {
+    const result = await executeAutonomousTask();
+    return res.json({ taskId, ...result });
+  }
+
+  // Schedule recurring task
+  const intervalMs = {
+    'hourly': 3600000, 'daily': 86400000, 'weekly': 604800000,
+    '5min': 300000, '15min': 900000, '30min': 1800000,
+  }[schedule] || 86400000;
+
+  const intervalId = setInterval(executeAutonomousTask, intervalMs);
+  agentSchedules.set(taskId, { intervalId, task, schedule, userId, created_at: new Date().toISOString() });
+
+  // Run immediately too
+  executeAutonomousTask();
+
+  res.json({ taskId, scheduled: true, schedule, message: `Taak "${task}" wordt elke ${schedule} uitgevoerd` });
+});
+
+// GET /api/agent/schedules — actieve geplande taken
+app.get('/api/agent/schedules', auth, (req, res) => {
+  const schedules = Array.from(agentSchedules.entries()).map(([id, data]) => ({
+    id, task: data.task, schedule: data.schedule, created_at: data.created_at
+  }));
+  res.json({ schedules, count: schedules.length });
+});
+
+// DELETE /api/agent/schedules/:taskId — stop geplande taak
+app.delete('/api/agent/schedules/:taskId', auth, (req, res) => {
+  const schedule = agentSchedules.get(req.params.taskId);
+  if (schedule) {
+    clearInterval(schedule.intervalId);
+    agentSchedules.delete(req.params.taskId);
+    res.json({ success: true, message: 'Taak gestopt' });
+  } else {
+    res.status(404).json({ error: 'Taak niet gevonden' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  SMART HOME — Home Assistant integratie
+// ═══════════════════════════════════════════════════════════════════════════
+
+app.get('/api/smart-home/devices', auth, async (req, res) => {
+  if (!HOME_ASSISTANT_URL) return res.json({ devices: [], message: 'HOME_ASSISTANT_URL niet geconfigureerd' });
+  try {
+    const r = await fetch(`${HOME_ASSISTANT_URL}/api/states`, {
+      headers: { Authorization: `Bearer ${HOME_ASSISTANT_TOKEN}`, 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(5000),
+    });
+    const states = await r.json();
+    const devices = states.filter(s => ['light','switch','climate','sensor','media_player','cover'].includes(s.entity_id.split('.')[0])).map(s => ({
+      id: s.entity_id, name: s.attributes?.friendly_name || s.entity_id,
+      state: s.state, type: s.entity_id.split('.')[0],
+      attributes: { brightness: s.attributes?.brightness, temperature: s.attributes?.temperature, unit: s.attributes?.unit_of_measurement },
+    }));
+    res.json({ devices, count: devices.length });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/smart-home/control', auth, async (req, res) => {
+  const { entity_id, action, data: actionData = {} } = req.body;
+  if (!HOME_ASSISTANT_URL || !entity_id) return res.status(400).json({ error: 'HOME_ASSISTANT_URL and entity_id required' });
+  try {
+    const domain = entity_id.split('.')[0];
+    const service = action || (domain === 'light' ? 'toggle' : 'toggle');
+    const r = await fetch(`${HOME_ASSISTANT_URL}/api/services/${domain}/${service}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${HOME_ASSISTANT_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entity_id, ...actionData }),
+    });
+    res.json({ success: r.ok, status: r.status });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/smart-home/scene', auth, async (req, res) => {
+  const { scene } = req.body; // bijv. 'work_mode', 'evening', 'sleep'
+  if (!HOME_ASSISTANT_URL) return res.status(503).json({ error: 'Home Assistant niet geconfigureerd' });
+  if (!anthropic) return res.status(503).json({ error: 'Anthropic required' });
+  try {
+    // JARVIS determines best device settings for the scene
+    const msg = await anthropic.messages.create({
+      model: 'claude-opus-4-5', max_tokens: 512,
+      system: 'Je bepaalt smart home instellingen voor een scene. Geef JSON terug: {"actions": [{"entity_id": "...", "service": "...", "data": {...}}]}',
+      messages: [{ role: 'user', content: `Scene: ${scene}. Genereer Home Assistant acties.` }],
+    });
+    const plan = JSON.parse(msg.content[0].text.replace(/```json?/g, '').replace(/```/g, '').trim());
+    for (const action of (plan.actions || [])) {
+      const domain = action.entity_id?.split('.')[0];
+      if (domain) {
+        await fetch(`${HOME_ASSISTANT_URL}/api/services/${domain}/${action.service}`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${HOME_ASSISTANT_TOKEN}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ entity_id: action.entity_id, ...action.data }),
+        }).catch(() => {});
+      }
+    }
+    res.json({ success: true, scene, actions_executed: plan.actions?.length || 0 });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  SOCIAL MEDIA — Multi-platform management
+// ═══════════════════════════════════════════════════════════════════════════
+
+app.post('/api/social/generate', auth, async (req, res) => {
+  const { topic, platforms = ['twitter', 'linkedin'], tone = 'professional', userId = 'default' } = req.body;
+  if (!topic || !anthropic) return res.status(400).json({ error: 'topic and Anthropic required' });
+  try {
+    const platformGuides = {
+      twitter: 'Max 280 tekens, gebruik hashtags, casual maar impactvol',
+      linkedin: 'Professioneel, 150-300 woorden, voeg waarde toe, sluit af met call-to-action',
+      instagram: 'Visueel beschrijvend, gebruik emoji, veel relevante hashtags',
+    };
+    const msg = await anthropic.messages.create({
+      model: 'claude-opus-4-5', max_tokens: 2048,
+      system: `Je bent een social media expert voor Doctor Jerro Z. Schrijf content voor meerdere platforms.
+Geef JSON terug: {"posts": {"platform": "tekst"}}. Schrijf in ${tone} toon. In het Nederlands tenzij anders gevraagd.`,
+      messages: [{ role: 'user', content: `Onderwerp: ${topic}
+Platforms: ${platforms.join(', ')}
+Richtlijnen:
+${platforms.map(p => `${p}: ${platformGuides[p] || 'Standaard post'}`).join('\n')}` }],
+    });
+    const result = JSON.parse(msg.content[0].text.replace(/```json?/g, '').replace(/```/g, '').trim());
+    if (supabase) {
+      await supabase.from('social_posts').insert({ user_id: userId, topic, posts: result.posts, platforms, status: 'draft', created_at: new Date().toISOString() }).catch(() => {});
+    }
+    res.json(result);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  CRM — Client Relationship Management
+// ═══════════════════════════════════════════════════════════════════════════
+
+app.get('/api/crm/clients', auth, async (req, res) => {
+  const { userId = 'default' } = req.query;
+  if (!supabase) return res.json({ clients: [] });
+  try {
+    const { data, error } = await supabase.from('clients').select('*').eq('user_id', userId).order('created_at', { ascending: false });
+    if (error) throw error;
+    res.json({ clients: data });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/crm/clients', auth, async (req, res) => {
+  const { userId = 'default', name, email, company, phone, notes, value, status = 'lead' } = req.body;
+  if (!name) return res.status(400).json({ error: 'name required' });
+  if (!supabase) return res.status(503).json({ error: 'Supabase required' });
+  try {
+    const { data, error } = await supabase.from('clients').insert({
+      user_id: userId, name, email: email || '', company: company || '',
+      phone: phone || '', notes: notes || '', value: parseFloat(value) || 0,
+      status, created_at: new Date().toISOString(),
+    }).select().single();
+    if (error) throw error;
+    res.json({ client: data });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.put('/api/crm/clients/:id', auth, async (req, res) => {
+  if (!supabase) return res.status(503).json({ error: 'Supabase required' });
+  try {
+    const { error } = await supabase.from('clients').update({ ...req.body, updated_at: new Date().toISOString() }).eq('id', req.params.id);
+    if (error) throw error;
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// POST /api/crm/email — JARVIS schrijft email aan klant
+app.post('/api/crm/email', auth, async (req, res) => {
+  const { clientId, subject, context, tone = 'professional' } = req.body;
+  if (!anthropic || !supabase) return res.status(503).json({ error: 'Anthropic and Supabase required' });
+  try {
+    const { data: client } = await supabase.from('clients').select('*').eq('id', clientId).single();
+    if (!client) return res.status(404).json({ error: 'Client niet gevonden' });
+    const msg = await anthropic.messages.create({
+      model: 'claude-opus-4-5', max_tokens: 1024,
+      system: `Je schrijft professionele emails namens Doctor Jerro Z. Toon: ${tone}. Schrijf in het Nederlands.`,
+      messages: [{ role: 'user', content: `Schrijf een email aan ${client.name} (${client.company || 'geen bedrijf'})
+Onderwerp: ${subject}
+Context: ${context || 'Geen extra context'}
+Email adres: ${client.email}` }],
+    });
+    res.json({ email: msg.content[0].text, recipient: client.email, subject });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  INVOICING — Factuur generatie
+// ═══════════════════════════════════════════════════════════════════════════
+
+app.post('/api/invoicing/generate', auth, async (req, res) => {
+  const { clientId, items, userId = 'default', dueDate, notes } = req.body;
+  if (!items?.length) return res.status(400).json({ error: 'items required' });
+  if (!anthropic) return res.status(503).json({ error: 'Anthropic required' });
+  try {
+    let client = null;
+    if (clientId && supabase) {
+      const { data } = await supabase.from('clients').select('*').eq('id', clientId).single();
+      client = data;
+    }
+    const subtotal = items.reduce((s, item) => s + (item.quantity * item.price), 0);
+    const vat = subtotal * 0.21;
+    const total = subtotal + vat;
+    const invoiceNumber = `INV-${Date.now().toString().slice(-8)}`;
+    // Generate professional HTML invoice
+    const msg = await anthropic.messages.create({
+      model: 'claude-opus-4-5', max_tokens: 4000,
+      system: 'Genereer een professionele HTML factuur. Strak, modern design. Zwart/wit met accent kleur. Geef alleen de HTML terug.',
+      messages: [{ role: 'user', content: `Factuur voor Doctor Jerro Z
+Factuurnummer: ${invoiceNumber}
+Klant: ${client ? client.name + ' - ' + client.company : 'Klant'}
+Email: ${client?.email || ''}
+Datum: ${new Date().toLocaleDateString('nl-NL')}
+Vervaldatum: ${dueDate || new Date(Date.now() + 30*86400000).toLocaleDateString('nl-NL')}
+Items: ${JSON.stringify(items)}
+Subtotaal: €${subtotal.toFixed(2)}
+BTW (21%): €${vat.toFixed(2)}
+Totaal: €${total.toFixed(2)}
+Notities: ${notes || ''}` }],
+    });
+    const invoiceHtml = msg.content[0].text.replace(/```html?/g, '').replace(/```/g, '').trim();
+    if (supabase) {
+      await supabase.from('invoices').insert({
+        user_id: userId, invoice_number: invoiceNumber, client_id: clientId,
+        items, subtotal, vat, total, html: invoiceHtml, status: 'draft',
+        due_date: dueDate, created_at: new Date().toISOString(),
+      }).catch(() => {});
+    }
+    res.json({ invoice_number: invoiceNumber, html: invoiceHtml, subtotal, vat, total });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/invoicing/list', auth, async (req, res) => {
+  const { userId = 'default' } = req.query;
+  if (!supabase) return res.json({ invoices: [] });
+  try {
+    const { data, error } = await supabase.from('invoices').select('id,invoice_number,total,status,due_date,created_at').eq('user_id', userId).order('created_at', { ascending: false });
+    if (error) throw error;
+    res.json({ invoices: data });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  GITHUB — Repository management
+// ═══════════════════════════════════════════════════════════════════════════
+
+app.get('/api/github/repos', auth, async (req, res) => {
+  if (!GITHUB_TOKEN) return res.json({ repos: [], message: 'GITHUB_TOKEN niet geconfigureerd' });
+  try {
+    const r = await fetch('https://api.github.com/user/repos?sort=updated&per_page=20', {
+      headers: { Authorization: `Bearer ${GITHUB_TOKEN}`, Accept: 'application/vnd.github.v3+json' },
+      signal: AbortSignal.timeout(8000),
+    });
+    const repos = await r.json();
+    res.json({ repos: (repos || []).map(repo => ({ id: repo.id, name: repo.name, description: repo.description, url: repo.html_url, stars: repo.stargazers_count, language: repo.language, updated: repo.updated_at, private: repo.private })) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/github/commits', auth, async (req, res) => {
+  const { repo } = req.query;
+  if (!GITHUB_TOKEN || !repo) return res.status(400).json({ error: 'GITHUB_TOKEN and repo required' });
+  try {
+    const r = await fetch(`https://api.github.com/repos/${repo}/commits?per_page=10`, {
+      headers: { Authorization: `Bearer ${GITHUB_TOKEN}`, Accept: 'application/vnd.github.v3+json' },
+    });
+    const commits = await r.json();
+    res.json({ commits: (commits || []).map(c => ({ sha: c.sha?.substring(0,7), message: c.commit?.message, author: c.commit?.author?.name, date: c.commit?.author?.date })) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  PWA — Progressive Web App (Mobile support)
+// ═══════════════════════════════════════════════════════════════════════════
+
+app.get('/api/pwa/manifest', (req, res) => {
+  res.json({
+    name: 'J.A.R.V.I.S. Command Center',
+    short_name: 'JARVIS',
+    description: 'Personal AI Command Center for Doctor Jerro Z',
+    start_url: '/',
+    display: 'standalone',
+    background_color: '#000508',
+    theme_color: '#00d4ff',
+    orientation: 'portrait-primary',
+    icons: [
+      { src: '/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any maskable' },
+      { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable' },
+    ],
+    categories: ['productivity', 'utilities'],
+    shortcuts: [
+      { name: 'Chat met JARVIS', url: '/chat', description: 'Open AI chat' },
+      { name: 'Taken', url: '/taken', description: 'Bekijk taken' },
+      { name: 'Agenda', url: '/agenda', description: 'Bekijk agenda' },
+    ],
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  SECURITY — Threat detection & monitoring
+// ═══════════════════════════════════════════════════════════════════════════
+
+const securityLog = [];
+
+app.get('/api/security/log', auth, (req, res) => {
+  res.json({ events: securityLog.slice(-50), count: securityLog.length });
+});
+
+app.post('/api/security/scan', auth, async (req, res) => {
+  const { url, code, type = 'code' } = req.body;
+  if (!anthropic) return res.status(503).json({ error: 'Anthropic required' });
+  try {
+    const target = type === 'url' ? `URL: ${url}` : `Code:
+${code?.substring(0, 3000)}`;
+    const msg = await anthropic.messages.create({
+      model: 'claude-opus-4-5', max_tokens: 1024,
+      system: `Je bent een security expert voor Doctor Jerro Z. Analyseer op kwetsbaarheden.
+Geef JSON: {"risk_level": "low|medium|high|critical", "issues": [{"type":"...","description":"...","line":0,"fix":"..."}], "summary":"...","score":0}`,
+      messages: [{ role: 'user', content: `Security scan voor Doctor Jerro Z:
+${target}` }],
+    });
+    const result = JSON.parse(msg.content[0].text.replace(/```json?/g, '').replace(/```/g, '').trim());
+    securityLog.push({ type: 'scan', target: url || 'code', result: result.risk_level, timestamp: new Date().toISOString() });
+    res.json(result);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Middleware: log suspicious requests
+app.use((req, _res, next) => {
+  const suspicious = ['/etc/passwd', '../', '<script', 'SELECT * FROM', 'DROP TABLE', 'UNION SELECT'];
+  const reqStr = JSON.stringify({ path: req.path, query: req.query, body: req.body });
+  if (suspicious.some(s => reqStr.toLowerCase().includes(s.toLowerCase()))) {
+    securityLog.push({ type: 'threat', path: req.path, ip: req.ip, timestamp: new Date().toISOString() });
+  }
+  next();
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  MONITORING — Uptime & performance
+// ═══════════════════════════════════════════════════════════════════════════
+
+const performanceMetrics = { requests: 0, errors: 0, avg_response_time: 0, start_time: Date.now() };
+
+app.use((req, res, next) => {
+  const start = Date.now();
+  performanceMetrics.requests++;
+  res.on('finish', () => {
+    const duration = Date.now() - start;
+    performanceMetrics.avg_response_time = Math.round((performanceMetrics.avg_response_time + duration) / 2);
+    if (res.statusCode >= 500) performanceMetrics.errors++;
+  });
+  next();
+});
+
+app.get('/api/monitoring', auth, (req, res) => {
+  const uptime = Math.floor((Date.now() - performanceMetrics.start_time) / 1000);
+  res.json({
+    uptime_seconds: uptime,
+    uptime_human: `${Math.floor(uptime/3600)}h ${Math.floor((uptime%3600)/60)}m`,
+    requests_total: performanceMetrics.requests,
+    errors_total: performanceMetrics.errors,
+    error_rate: performanceMetrics.requests ? ((performanceMetrics.errors / performanceMetrics.requests) * 100).toFixed(2) + '%' : '0%',
+    avg_response_ms: performanceMetrics.avg_response_time,
+    memory_mb: Math.round(process.memoryUsage().heapUsed / 1024 / 1024),
+    node_version: process.version,
+    environment: NODE_ENV,
+    timestamp: new Date().toISOString(),
+  });
+});
+
 // ═══════════════════════════════════════════════════════════════════════════
 //  HELPERS
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1777,6 +2408,9 @@ app.listen(PORT, '0.0.0.0', () => console.log(`
 ║  ElevenLabs:${ELEVENLABS_KEY ? '✓ Configured' : '✗ Not configured'}                     
 ║  Telegram:  ${TELEGRAM_BOT_TOKEN ? '✓ Configured' : '✗ Not configured'}                     
 ║  News API:  ${NEWS_API_KEY ? '✓ Configured' : '✗ Not configured'}                     
+║  Finance:   ${COINGECKO_API_KEY || ALPHA_VANTAGE_KEY ? '✓ Configured' : '✗ Not configured'}                     
+║  Smart Home:${HOME_ASSISTANT_URL ? '✓ Configured' : '✗ Not configured'}                     
+║  GitHub:    ${GITHUB_TOKEN ? '✓ Configured' : '✗ Not configured'}                     
 ╚══════════════════════════════════════════════════╝
 `));
 
